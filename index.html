@@ -1,0 +1,798 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#f4ede1" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="Sleep Log" />
+<title>The Sleep Log</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,300;0,9..144,400;0,9..144,500;1,9..144,400;1,9..144,500&family=JetBrains+Mono:wght@300;400;500&display=swap" />
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #f4ede1;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #root { min-height: 100vh; }
+  .sleeplog, .sleeplog * { box-sizing: border-box; }
+  .sleeplog {
+    font-family: 'Fraunces', Georgia, serif;
+    -webkit-font-smoothing: antialiased;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .sleeplog-mono {
+    font-family: 'JetBrains Mono', 'Courier New', monospace;
+  }
+  .sleeplog input[type="time"] {
+    background: transparent;
+    border: none;
+    color: inherit;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 28px;
+    font-weight: 300;
+    letter-spacing: -0.01em;
+    color-scheme: light;
+    padding: 0;
+    width: 100%;
+    text-align: center;
+    cursor: pointer;
+  }
+  .sleeplog input[type="time"]:focus { outline: none; }
+  .sleeplog input[type="time"]::-webkit-calendar-picker-indicator {
+    background: transparent;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .sleeplog-grain::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.045;
+    background-image: radial-gradient(circle at 1px 1px, #2b2520 0.5px, transparent 0);
+    background-size: 3px 3px;
+    z-index: 1;
+  }
+  @keyframes sleeplog-pulse {
+    0%, 100% { opacity: 0.4; }
+    50% { opacity: 1; }
+  }
+  .sleeplog-pulse { animation: sleeplog-pulse 2.4s ease-in-out infinite; }
+  .sleeplog-habit:active { opacity: 0.6; }
+  .sleeplog-fade-in {
+    animation: sleeplog-fade 0.6s ease-out;
+  }
+  @keyframes sleeplog-fade {
+    from { opacity: 0; transform: translateY(4px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+</style>
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect } = React;
+
+const STORAGE_PREFIX = 'sleep_log_v1:';
+const TARGET_WAKE = '07:30';
+const TARGET_BED = '23:00';
+
+const HABITS = [
+  { id: 'sunlight_am', label: 'Morning sunlight', detail: '10+ min within 30 min of waking' },
+  { id: 'caffeine', label: 'Caffeine cutoff', detail: 'Done by 1:30 PM' },
+  { id: 'sunlight_pm', label: 'Afternoon sunlight', detail: '10+ min before sunset' },
+  { id: 'dim_lights', label: 'Dim the lights', detail: 'Overhead lights off by 10 PM' },
+  { id: 'in_bed', label: 'In bed on time', detail: 'By 11:30 PM' },
+];
+
+const INTAKE = [
+  { id: 'alcohol', label: 'Alcohol', detail: 'Any last night' },
+  { id: 'cannabis', label: 'Cannabis', detail: 'Any last night' },
+];
+
+const formatKey = (d) => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+const formatLong = (d) =>
+  d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
+
+const dayInitial = (d) => 'SMTWTFS'[d.getDay()];
+
+const parseTime = (s) => {
+  if (!s || typeof s !== 'string') return null;
+  const [h, m] = s.split(':').map(Number);
+  if (isNaN(h) || isNaN(m)) return null;
+  return h * 60 + m;
+};
+
+const sleepDuration = (bed, wake) => {
+  const b = parseTime(bed);
+  const w = parseTime(wake);
+  if (b == null || w == null) return null;
+  let diff = w - b;
+  if (diff <= 0) diff += 24 * 60;
+  return diff;
+};
+
+const formatDuration = (mins) => {
+  const h = Math.floor(mins / 60);
+  const m = Math.round(mins % 60);
+  return `${h}h ${String(m).padStart(2, '0')}m`;
+};
+
+const loadEntry = (key) => {
+  try {
+    const v = localStorage.getItem(STORAGE_PREFIX + key);
+    return v ? JSON.parse(v) : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+const saveEntry = (key, value) => {
+  try {
+    localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(value));
+    return true;
+  } catch (e) {
+    return false;
+  }
+};
+
+const ACCENT = '#a8762e';
+const ACCENT_RGB = '168, 118, 46';
+const RUST = '#8a4f3a';
+const MUTED = '#8a7d6a';
+const SURFACE = '#ece3d2';
+const BORDER = 'rgba(43, 37, 32, 0.1)';
+const BG = '#f4ede1';
+const TEXT = '#2b2520';
+const DIM = '#c5b9a3';
+
+function SleepLog() {
+  const today = new Date();
+  const todayKey = formatKey(today);
+  const [data, setData] = useState({ wakeTime: '', bedTime: '', habits: {}, intake: {} });
+  const [history, setHistory] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    try {
+      let td = { wakeTime: '', bedTime: '', habits: {}, intake: {} };
+      const parsed = loadEntry(todayKey);
+      if (parsed) {
+        td = { habits: {}, intake: {}, wakeTime: '', bedTime: '', ...parsed };
+      }
+      setData(td);
+
+      const hist = [];
+      for (let i = 13; i >= 0; i--) {
+        const d = new Date();
+        d.setDate(d.getDate() - i);
+        const k = formatKey(d);
+        let entry = { habits: {}, intake: {} };
+        if (k === todayKey) {
+          entry = td;
+        } else {
+          const p = loadEntry(k);
+          if (p) entry = { habits: {}, intake: {}, ...p };
+        }
+        hist.push({ date: d, key: k, ...entry });
+      }
+      setHistory(hist);
+      setLoading(false);
+    } catch (e) {
+      setError(e.message);
+      setLoading(false);
+    }
+  }, []);
+
+  const save = (next) => {
+    setData(next);
+    setHistory((h) => (h ? h.map((d) => (d.key === todayKey ? { ...d, ...next } : d)) : h));
+    if (!saveEntry(todayKey, next)) {
+      setError('Save failed');
+    }
+  };
+
+  const toggle = (id) =>
+    save({ ...data, habits: { ...data.habits, [id]: !data.habits[id] } });
+  const toggleIntake = (id) =>
+    save({ ...data, intake: { ...data.intake, [id]: !data.intake[id] } });
+  const setTime = (field, val) => save({ ...data, [field]: val });
+
+  const completedCount = HABITS.filter((h) => data.habits[h.id]).length;
+
+  const calculateAvgSleep = () => {
+    if (!history) return null;
+    const last7 = history.slice(-7);
+    const durations = last7
+      .map((d) => sleepDuration(d.bedTime, d.wakeTime))
+      .filter((d) => d != null && d > 60 && d < 16 * 60);
+    if (durations.length === 0) return null;
+    const avg = durations.reduce((a, b) => a + b, 0) / durations.length;
+    return { avg, count: durations.length };
+  };
+
+  const avgSleep = calculateAvgSleep();
+
+  const calculateStreak = () => {
+    if (!history) return 0;
+    let streak = 0;
+    for (let i = history.length - 1; i >= 0; i--) {
+      const d = history[i];
+      const allDone = HABITS.every((h) => d.habits && d.habits[h.id]);
+      if (i === history.length - 1) {
+        if (allDone) streak++;
+        continue;
+      }
+      if (allDone) streak++;
+      else break;
+    }
+    return streak;
+  };
+
+  const streak = calculateStreak();
+
+  if (loading) {
+    return (
+      <div
+        className="sleeplog"
+        style={{
+          minHeight: '100vh',
+          background: BG,
+          color: TEXT,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+        }}
+      >
+        <div
+          className="sleeplog-mono sleeplog-pulse"
+          style={{
+            fontSize: '11px',
+            letterSpacing: '0.3em',
+            textTransform: 'uppercase',
+            color: MUTED,
+          }}
+        >
+          loading log
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="sleeplog sleeplog-grain"
+      style={{
+        minHeight: '100vh',
+        background: BG,
+        color: TEXT,
+        position: 'relative',
+        paddingBottom: '40px',
+      }}
+    >
+      <div
+        className="sleeplog-fade-in"
+        style={{ maxWidth: '480px', margin: '0 auto', padding: '36px 22px 0', position: 'relative', zIndex: 2 }}
+      >
+        <div style={{ marginBottom: '36px' }}>
+          <div
+            className="sleeplog-mono"
+            style={{
+              fontSize: '10px',
+              letterSpacing: '0.32em',
+              textTransform: 'uppercase',
+              color: MUTED,
+              marginBottom: '14px',
+            }}
+          >
+            ✺ &nbsp;The Sleep Log
+          </div>
+          <h1
+            style={{
+              fontSize: '30px',
+              fontWeight: 400,
+              fontStyle: 'italic',
+              margin: 0,
+              lineHeight: 1.15,
+              letterSpacing: '-0.01em',
+            }}
+          >
+            {formatLong(today)}
+          </h1>
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            borderTop: `1px solid ${BORDER}`,
+            borderBottom: `1px solid ${BORDER}`,
+            marginBottom: '32px',
+          }}
+        >
+          <div
+            style={{
+              textAlign: 'center',
+              padding: '28px 12px 30px',
+              borderRight: `1px solid ${BORDER}`,
+            }}
+          >
+            <div
+              className="sleeplog-mono"
+              style={{
+                fontSize: '9px',
+                letterSpacing: '0.3em',
+                textTransform: 'uppercase',
+                color: MUTED,
+                marginBottom: '14px',
+              }}
+            >
+              streak
+            </div>
+            <div
+              style={{
+                fontSize: '54px',
+                fontWeight: 300,
+                lineHeight: 1,
+                color: streak > 0 ? ACCENT : DIM,
+                fontStyle: 'italic',
+                letterSpacing: '-0.04em',
+                fontFamily: 'Fraunces, serif',
+              }}
+            >
+              {streak}
+            </div>
+            <div
+              style={{
+                fontSize: '12px',
+                color: MUTED,
+                fontStyle: 'italic',
+                marginTop: '8px',
+              }}
+            >
+              {streak === 1 ? 'night' : 'nights'}
+            </div>
+          </div>
+          <div
+            style={{
+              textAlign: 'center',
+              padding: '28px 12px 30px',
+            }}
+          >
+            <div
+              className="sleeplog-mono"
+              style={{
+                fontSize: '9px',
+                letterSpacing: '0.3em',
+                textTransform: 'uppercase',
+                color: MUTED,
+                marginBottom: '14px',
+              }}
+            >
+              avg sleep
+            </div>
+            <div
+              style={{
+                fontSize: '36px',
+                fontWeight: 300,
+                lineHeight: 1,
+                color: avgSleep ? TEXT : DIM,
+                fontStyle: 'italic',
+                letterSpacing: '-0.02em',
+                fontFamily: 'Fraunces, serif',
+                marginTop: '12px',
+              }}
+            >
+              {avgSleep ? formatDuration(avgSleep.avg) : '—'}
+            </div>
+            <div
+              style={{
+                fontSize: '12px',
+                color: MUTED,
+                fontStyle: 'italic',
+                marginTop: '8px',
+              }}
+            >
+              {avgSleep ? `over ${avgSleep.count} night${avgSleep.count === 1 ? '' : 's'}` : 'log times to see'}
+            </div>
+          </div>
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: '1px',
+            background: BORDER,
+            marginBottom: '40px',
+            borderRadius: '3px',
+            overflow: 'hidden',
+          }}
+        >
+          {[
+            { field: 'bedTime', label: 'in bed', target: TARGET_BED, icon: '◐' },
+            { field: 'wakeTime', label: 'awake', target: TARGET_WAKE, icon: '◑' },
+          ].map(({ field, label, target, icon }) => (
+            <div
+              key={field}
+              style={{
+                background: SURFACE,
+                padding: '22px 12px',
+                position: 'relative',
+              }}
+            >
+              <div
+                className="sleeplog-mono"
+                style={{
+                  fontSize: '9px',
+                  letterSpacing: '0.3em',
+                  textTransform: 'uppercase',
+                  color: MUTED,
+                  marginBottom: '12px',
+                  textAlign: 'center',
+                }}
+              >
+                {icon}&nbsp;&nbsp;{label}
+              </div>
+              <div style={{ position: 'relative', textAlign: 'center', minHeight: '34px' }}>
+                <input
+                  type="time"
+                  value={data[field] || ''}
+                  onChange={(e) => setTime(field, e.target.value)}
+                  style={{
+                    color: data[field] ? TEXT : DIM,
+                  }}
+                />
+              </div>
+              <div
+                className="sleeplog-mono"
+                style={{
+                  fontSize: '9px',
+                  letterSpacing: '0.2em',
+                  textTransform: 'uppercase',
+                  color: MUTED,
+                  marginTop: '12px',
+                  textAlign: 'center',
+                }}
+              >
+                target &nbsp;{target}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ marginBottom: '40px' }}>
+          <div
+            className="sleeplog-mono"
+            style={{
+              fontSize: '10px',
+              letterSpacing: '0.3em',
+              textTransform: 'uppercase',
+              color: MUTED,
+              marginBottom: '18px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+            }}
+          >
+            <span>protocol</span>
+            <span style={{ flex: 1, height: '1px', background: BORDER }} />
+            <span style={{ color: completedCount === HABITS.length ? ACCENT : MUTED }}>
+              {completedCount}/{HABITS.length}
+            </span>
+          </div>
+          {HABITS.map((h, idx) => {
+            const done = !!data.habits[h.id];
+            return (
+              <button
+                key={h.id}
+                onClick={() => toggle(h.id)}
+                className="sleeplog-habit"
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '16px',
+                  padding: '18px 4px',
+                  background: 'transparent',
+                  border: 'none',
+                  borderBottom: idx === HABITS.length - 1 ? 'none' : `1px solid ${BORDER}`,
+                  color: 'inherit',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                  transition: 'opacity 0.2s',
+                }}
+              >
+                <div
+                  style={{
+                    width: '20px',
+                    height: '20px',
+                    borderRadius: '50%',
+                    border: `1.5px solid ${done ? ACCENT : DIM}`,
+                    background: done ? ACCENT : 'transparent',
+                    flexShrink: 0,
+                    marginTop: '3px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    transition: 'all 0.25s',
+                    boxShadow: done ? `0 0 12px ${ACCENT}40` : 'none',
+                  }}
+                >
+                  {done && (
+                    <div
+                      style={{
+                        width: '5px',
+                        height: '5px',
+                        borderRadius: '50%',
+                        background: BG,
+                      }}
+                    />
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
+                    style={{
+                      fontSize: '17px',
+                      fontWeight: 400,
+                      fontStyle: done ? 'italic' : 'normal',
+                      color: done ? MUTED : TEXT,
+                      marginBottom: '3px',
+                      transition: 'all 0.25s',
+                    }}
+                  >
+                    {h.label}
+                  </div>
+                  <div
+                    className="sleeplog-mono"
+                    style={{
+                      fontSize: '11px',
+                      color: MUTED,
+                      letterSpacing: '0.01em',
+                    }}
+                  >
+                    {h.detail}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ marginBottom: '40px' }}>
+          <div
+            className="sleeplog-mono"
+            style={{
+              fontSize: '10px',
+              letterSpacing: '0.3em',
+              textTransform: 'uppercase',
+              color: MUTED,
+              marginBottom: '18px',
+              display: 'flex',
+              alignItems: 'center',
+              gap: '12px',
+            }}
+          >
+            <span>logged</span>
+            <span style={{ flex: 1, height: '1px', background: BORDER }} />
+            <span style={{ fontStyle: 'italic', fontFamily: 'Fraunces, serif', textTransform: 'none', letterSpacing: '0', fontSize: '11px' }}>
+              not scored
+            </span>
+          </div>
+          {INTAKE.map((h, idx) => {
+            const noted = !!data.intake[h.id];
+            return (
+              <button
+                key={h.id}
+                onClick={() => toggleIntake(h.id)}
+                className="sleeplog-habit"
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: '16px',
+                  padding: '18px 4px',
+                  background: 'transparent',
+                  border: 'none',
+                  borderBottom: idx === INTAKE.length - 1 ? 'none' : `1px solid ${BORDER}`,
+                  color: 'inherit',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                  transition: 'opacity 0.2s',
+                }}
+              >
+                <div
+                  style={{
+                    width: '20px',
+                    height: '20px',
+                    borderRadius: '3px',
+                    border: `1.5px solid ${noted ? RUST : DIM}`,
+                    background: noted ? RUST : 'transparent',
+                    flexShrink: 0,
+                    marginTop: '3px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    transition: 'all 0.25s',
+                  }}
+                >
+                  {noted && (
+                    <div
+                      style={{
+                        width: '8px',
+                        height: '1.5px',
+                        background: BG,
+                      }}
+                    />
+                  )}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div
+                    style={{
+                      fontSize: '17px',
+                      fontWeight: 400,
+                      fontStyle: noted ? 'italic' : 'normal',
+                      color: noted ? RUST : TEXT,
+                      marginBottom: '3px',
+                      transition: 'all 0.25s',
+                    }}
+                  >
+                    {h.label}
+                  </div>
+                  <div
+                    className="sleeplog-mono"
+                    style={{
+                      fontSize: '11px',
+                      color: MUTED,
+                      letterSpacing: '0.01em',
+                    }}
+                  >
+                    {h.detail}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ marginBottom: '40px' }}>
+          <div
+            className="sleeplog-mono"
+            style={{
+              fontSize: '10px',
+              letterSpacing: '0.3em',
+              textTransform: 'uppercase',
+              color: MUTED,
+              marginBottom: '16px',
+            }}
+          >
+            ─── last fourteen nights ───
+          </div>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(14, 1fr)',
+              gap: '4px',
+            }}
+          >
+            {history &&
+              history.map((d) => {
+                const total = HABITS.length;
+                const done = HABITS.filter((h) => d.habits && d.habits[h.id]).length;
+                const ratio = done / total;
+                const isToday = d.key === todayKey;
+                return (
+                  <div
+                    key={d.key}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: '6px',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: '100%',
+                        aspectRatio: '1 / 1',
+                        borderRadius: '2px',
+                        background:
+                          ratio === 0
+                            ? 'transparent'
+                            : ratio === 1
+                            ? ACCENT
+                            : `rgba(${ACCENT_RGB}, ${0.18 + ratio * 0.55})`,
+                        border: `1px solid ${
+                          isToday ? ACCENT : ratio > 0 ? 'transparent' : BORDER
+                        }`,
+                        boxShadow:
+                          isToday && ratio === 1 ? `0 0 8px ${ACCENT}80` : 'none',
+                        transition: 'all 0.3s',
+                      }}
+                    />
+                    <div
+                      className="sleeplog-mono"
+                      style={{
+                        fontSize: '8px',
+                        color: isToday ? ACCENT : MUTED,
+                        letterSpacing: '0.1em',
+                        fontWeight: isToday ? 500 : 300,
+                      }}
+                    >
+                      {dayInitial(d.date)}
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        </div>
+
+        <div
+          style={{
+            fontSize: '13px',
+            color: MUTED,
+            textAlign: 'center',
+            fontStyle: 'italic',
+            letterSpacing: '0.02em',
+            lineHeight: 1.5,
+          }}
+        >
+          wake time is the anchor.
+          <br />
+          all else follows.
+        </div>
+
+        {error && (
+          <div
+            style={{
+              position: 'fixed',
+              bottom: '20px',
+              left: '20px',
+              right: '20px',
+              background: '#fde8e4',
+              color: '#8a2a2a',
+              padding: '12px',
+              borderRadius: '4px',
+              fontSize: '12px',
+              fontFamily: 'JetBrains Mono, monospace',
+              border: '1px solid #e8c4bf',
+              zIndex: 10,
+            }}
+          >
+            {error}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<SleepLog />);
+</script>
+</body>
+</html>
